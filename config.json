@@ -1,0 +1,32 @@
+{
+  "capture": {
+    "range": "hotkey",
+    "hotkey": "F12",
+    "duration": 20
+  },
+  "analysis": {
+    "scope": "graph",
+    "top_k": 10
+  },
+  "compute": {
+    "enabled": false,
+    "tool": "ncu",
+    "top_k": 1,
+    "graph_profiling": "node",
+    "invocation": 1,
+    "replay_mode": "kernel",
+    "cache_control": "all",
+    "clock_control": "base",
+    "sections": [
+      "SpeedOfLight",
+      "LaunchStats",
+      "Occupancy",
+      "SchedulerStats",
+      "WarpStateStats",
+      "MemoryWorkloadAnalysis",
+      "InstructionStats",
+      "SourceCounters"
+    ]
+  },
+  "out_root": "runs"
+}
