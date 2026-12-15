@@ -6,6 +6,7 @@ __pycache__/
 venv/
 .env
 .env.*
+logical_kernels.json
 *.nsys-rep
 *.ncu-rep
 *.sqlite

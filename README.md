@@ -5,9 +5,10 @@ Nsight Systems and Compute captures are exported to SQLite & CSV, stored in MySQ
 
 ## Requirements
 
-- Windows, NVIDIA GPU, Nsight Systems & Compute on `PATH` 
-- Python 
-- MySQL Server 8.0+ 
+- Windows, NVIDIA GPU, Nsight Systems on `PATH`
+- Nsight Compute on `PATH` for `--compute-only` and Diagnostics
+- Python 3.10+
+- MySQL Server 8.0+
 
 ## Setup
 
@@ -18,8 +19,8 @@ Nsight Systems and Compute captures are exported to SQLite & CSV, stored in MySQ
    ```
 
 2. Have a MySQL server running.
-  The setup script uses `localhost:3306`, database `cuda_perf_analytics`, administrator `root`, and application user `perf` by default. 
-   It asks only for the MySQL root password and creates a restricted account with a generated password: 
+   The setup script uses `localhost:3306`, database `cuda_perf_analytics`, administrator `root`, and application user `perf` by default. 
+    It asks only for the MySQL root password.
 
    ```powershell
    python python\init_db.py
@@ -45,9 +46,12 @@ python python\run.py application_name --run-name "base"
 
 `--run-name` is optional but ideal when comparing multiple runs and keeping track of build change performance
 
-The application is launched under Nsight Systems. Default `config.json`, collection uses hotkey capture for up to 20 seconds: load the scene, start the simulation, press **F12** to begin, press **F12** again (or ideally wait out the duration) to stop. The run exports the capture and prints the top kernels by GPU time.
+The application is launched under Nsight Systems. 
+Default `config.json`, collection uses hotkey capture for up to 20 seconds: load the scene, start the simulation, press **F12** to begin, press **F12** again (or ideally wait out the duration) to stop. 
+The run exports the capture and prints the top kernels by GPU time.
 
-A Nsight Compute capture requires a separate run using `--compute-only`.
+A Nsight Compute capture can be attached to an existing Systems session with `--compute-only <session_id>`. 
+Nsight Compute is only required for that mode and for the Diagnostics dashboard page.
 
 20 seconds is the default run duration, edit the `config.json` for your needs.
 
@@ -62,6 +66,6 @@ streamlit run python/dashboard.py
 ```
 It reads `.env` and provides three pages:
 
-- **Session** - session totals, a treemap showing which kernels consume the most GPU time and the highest p95 latencies.
-- **Trends** - per-kernel latency across cumulative runs on a numeric run axis, with log-scale option, baseline-relative mode, and a regression table comparing avg/p50/p95 against a baseline run.
+- **Session** - session totals, a treemap showing which kernels consume the most GPU time.
+- **Trends** - per-kernel latency across cumulative runs.
 - **Diagnostics** - Nsight Compute occupancy, memory, warp stalls, instructions, and local memory.

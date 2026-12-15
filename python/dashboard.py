@@ -33,6 +33,7 @@ st.markdown(
 st.title("CUDA Performance Analytics")
 
 
+@st.cache_data(ttl=30, max_entries=32, show_spinner=False)
 def query(sql: str, params: tuple | None = None) -> pd.DataFrame:
     database = connect()
     try:
@@ -318,7 +319,10 @@ def render_kernel_details(
 
 def render_session_page(scope: str) -> None:
     view = "v_kernel_graph_stats" if scope == "graph" else "v_kernel_session_stats"
-    runs = query("SELECT * FROM v_run_overview ORDER BY run_id DESC")
+    runs = query(
+        "SELECT * FROM v_run_overview "
+        "ORDER BY started_at_utc DESC, session_id DESC"
+    )
     if runs.empty:
         st.warning("No runs ingested yet.")
         return
@@ -470,8 +474,19 @@ def render_systems_trends(scope: str) -> None:
     order = list(sessions["run_short"])
 
     display = st.sidebar.radio("Display", ("Absolute", "% vs baseline"))
-    baseline = st.sidebar.selectbox("Baseline", order, index=0)
-    compare = st.sidebar.selectbox("Compare run", order, index=len(order) - 1)
+    latest_session = int(sessions["session_id"].iloc[-1])
+    baseline = st.sidebar.selectbox(
+        "Baseline",
+        order,
+        index=max(0, len(order) - 2),
+        key=f"baseline_{latest_session}",
+    )
+    compare = st.sidebar.selectbox(
+        "Compare run",
+        order,
+        index=len(order) - 1,
+        key=f"compare_{latest_session}",
+    )
     log_scale = st.sidebar.checkbox(
         "Log scale (Y)", value=False, disabled=(display != "Absolute")
     )
@@ -593,6 +608,9 @@ def render_systems_trends(scope: str) -> None:
 
     st.divider()
     st.subheader("Run Comparison")
+    if len(order) < 2:
+        st.info("Add another run to enable run comparison.")
+        return
     if compare == baseline:
         st.info("Select different baseline and comparison runs.")
         return
@@ -1502,12 +1520,19 @@ def main() -> None:
         else:
             render_trends_page()
     except mysql.connector.Error as exc:
-        st.error(
-            "Database schema or views are missing or outdated. Run "
-            "python python/init_db.py as an administrator, or "
-            "python python/init_db.py --check to validate the installation. "
-            f"Details: {exc}"
-        )
+        if exc.errno in (1044, 1045, 1698):
+            st.error(
+                "Cannot authenticate to MySQL. Check that MYSQL_USER and "
+                "MYSQL_PASSWORD in .env match the MySQL account. "
+                f"Details: {exc}"
+            )
+        else:
+            st.error(
+                "Database schema or views are missing or outdated. Run "
+                "python python/init_db.py as an administrator, or "
+                "python python/init_db.py --check to validate the installation. "
+                f"Details: {exc}"
+            )
         st.stop()
 
 

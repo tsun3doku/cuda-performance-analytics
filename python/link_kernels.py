@@ -2,7 +2,7 @@ import argparse
 
 from dotenv import load_dotenv
 
-from ingest import connect, validate_schema
+from ingest import connect, save_logical_mapping, validate_schema
 
 
 def main() -> int:
@@ -38,12 +38,14 @@ def main() -> int:
 
     placeholders = ", ".join(["%s"] * len(kernel_ids))
     cursor.execute(
-        "SELECT id, application_id, short_name, demangled_name "
-        f"FROM kernels WHERE id IN ({placeholders})",
+        "SELECT id, application_id, name_hash, mangled_name, short_name, "
+        f"demangled_name FROM kernels WHERE id IN ({placeholders})",
         tuple(kernel_ids),
     )
     found = {
-        int(row[0]): (int(row[1]), row[2], row[3])
+        int(row[0]): (
+            int(row[1]), row[2], row[3], row[4], row[5]
+        )
         for row in cursor.fetchall()
     }
     missing = [kernel_id for kernel_id in kernel_ids if kernel_id not in found]
@@ -62,7 +64,7 @@ def main() -> int:
         return 1
 
     for kernel_id in kernel_ids:
-        _, short_name, demangled_name = found[kernel_id]
+        _, _, _, short_name, demangled_name = found[kernel_id]
         print(f"{kernel_id}: {short_name}")
         print(f"    {demangled_name}")
 
@@ -122,6 +124,23 @@ def main() -> int:
             f"{sessions}; resolve the captures or unlink the conflicting "
             "kernel IDs first"
         )
+        database.rollback()
+        database.close()
+        return 1
+
+    entries = [
+        {
+            "name_hash": found[kernel_id][1],
+            "mangled_name": found[kernel_id][2],
+            "short_name": found[kernel_id][3],
+            "demangled_name": found[kernel_id][4],
+        }
+        for kernel_id in kernel_ids
+    ]
+    try:
+        save_logical_mapping(args.app, args.logical, entries)
+    except (OSError, ValueError) as exc:
+        print(f"error: could not persist logical mapping: {exc}")
         database.rollback()
         database.close()
         return 1

@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS variants (
   id INT UNSIGNED NOT NULL AUTO_INCREMENT,
   application_id INT UNSIGNED NOT NULL,
   label VARCHAR(255) NOT NULL,
-  exe_sha256 CHAR(64) NOT NULL,
+  exe_sha256 CHAR(64) NULL,
   vcs_type VARCHAR(32) NULL,
   vcs_revision VARCHAR(64) NULL,
   vcs_dirty BOOLEAN NULL,

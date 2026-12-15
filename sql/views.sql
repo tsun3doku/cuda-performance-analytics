@@ -135,5 +135,5 @@ FROM kernel_profiles p
 JOIN kernels k ON k.id = p.kernel_id
 JOIN kernel_metrics m ON m.profile_id = p.id;
 
-INSERT INTO schema_meta (id, version) VALUES (1, 2)
+INSERT INTO schema_meta (id, version) VALUES (1, 3)
 ON DUPLICATE KEY UPDATE version = VALUES(version);

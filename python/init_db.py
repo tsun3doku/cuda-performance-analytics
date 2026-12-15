@@ -1,5 +1,6 @@
 import argparse
 import getpass
+import os
 import re
 import secrets
 import sys
@@ -8,7 +9,12 @@ from pathlib import Path
 import mysql.connector
 from dotenv import dotenv_values
 
-from ingest import SCHEMA_VERSION, validate_schema
+from ingest import (
+    SCHEMA_VERSION,
+    default_out_root,
+    ingest_all,
+    validate_schema,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 ENV_PATH = ROOT / ".env"
@@ -246,7 +252,7 @@ def initialize() -> int:
         else f"MySQL password for {admin_user}: "
     )
 
-    print("[1/5] Connecting to MySQL")
+    print("[1/6] Connecting to MySQL")
     try:
         admin = connect_admin(host, port, admin_user, admin_password)
     except mysql.connector.Error as exc:
@@ -286,18 +292,18 @@ def initialize() -> int:
             )
 
         write_environment(settings)
-        print("[2/5] Initializing database schema")
+        print("[2/6] Initializing database schema")
         run_script(cursor, SCHEMA_PATH)
-        print("[3/5] Creating SQL views")
+        print("[3/6] Creating SQL views")
         run_script(cursor, VIEWS_PATH)
-        print("[4/5] Creating application account")
+        print("[4/6] Creating application account")
         create_application_user(
             cursor, database, app_user, settings["app_password"], account_host
         )
     finally:
         admin.close()
 
-    print("[5/5] Validating database")
+    print("[5/6] Validating database")
     try:
         application = connect_application(
             host, port, app_user, settings["app_password"], database
@@ -318,6 +324,18 @@ def initialize() -> int:
         application.close()
     if problem is not None:
         raise SetupError(f"database validation failed: {problem}")
+
+    os.environ["MYSQL_HOST"] = host
+    os.environ["MYSQL_PORT"] = str(port)
+    os.environ["MYSQL_USER"] = app_user
+    os.environ["MYSQL_PASSWORD"] = settings["app_password"]
+    os.environ["MYSQL_DATABASE"] = database
+    print("[6/6] Importing existing captures")
+    if not ingest_all(default_out_root()):
+        print(
+            "\nerror: database initialized, but some capture imports failed"
+        )
+        return 1
 
     print("\nDatabase initialization successful.")
     print(f"Configuration written to {ENV_PATH}")

@@ -1,6 +1,8 @@
 import argparse
 import json
 import sys
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import mysql.connector
@@ -9,12 +11,26 @@ from analysis import print_ranking, rank_kernels
 from capture_ncu import capture_compute
 from capture_nsys import capture, resolve_exe
 from ingest import (
+    MANIFEST_VERSION,
+    apply_logical_mappings,
     connect,
     ingest,
     ingest_compute,
     sha256_file,
     validate_schema,
+    write_manifest,
 )
+
+
+def load_parameters(value) -> dict:
+    if isinstance(value, dict):
+        parameters = dict(value)
+    elif value:
+        parameters = json.loads(value)
+    else:
+        parameters = {}
+    parameters.pop("run_duration_ms", None)
+    return parameters
 
 
 def capture_and_ingest_compute(
@@ -25,6 +41,7 @@ def capture_and_ingest_compute(
     app_args: list[str],
     out_root: Path,
     allow_app_crash: bool,
+    context: dict,
 ) -> int:
     try:
         report = capture_compute(
@@ -40,13 +57,49 @@ def capture_and_ingest_compute(
         print(f"error: compute capture failed: {exc}")
         return 1
     print(f"      {report['report_path']}")
+    compute_capture_id = str(uuid.uuid4())
+    manifest = {
+        "manifest_version": MANIFEST_VERSION,
+        "capture_id": compute_capture_id,
+        "profiler": "compute",
+        "systems_capture_id": context["systems_capture_id"],
+        "application": context["application"],
+        "run_label": context["run_label"],
+        "variant_label": context["variant_label"],
+        "exe_path": str(exe),
+        "exe_sha256": context["exe_sha256"],
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "parameters": context["parameters"],
+        "capture_config": {
+            **compute_config,
+            "app_exit_code": report.get("app_exit_code"),
+        },
+        "artifact": "profile.ncu-rep",
+        "metrics": "metrics.csv",
+        "source": "source.txt",
+        "details": "details.txt",
+        "tool_version": report["tool_version"],
+        "started_at": report["started_at"].astimezone(timezone.utc).isoformat(),
+        "ended_at": report["ended_at"].astimezone(timezone.utc).isoformat(),
+        "kernels": [kernel["mangled_name"] for kernel in kernels],
+    }
+    try:
+        write_manifest(Path(report["report_path"]).parent, manifest)
+    except (OSError, ValueError) as exc:
+        print(f"error: failed to write compute manifest: {exc}")
+        return 1
     if report["missing_names"]:
         print("error: incomplete Compute capture")
         for name in report["missing_names"]:
             print(f"  missing: {name}")
         return 1
     compute_session = ingest_compute(
-        report, kernels, compute_config, systems_session_id
+        report,
+        kernels,
+        compute_config,
+        systems_session_id,
+        capture_id=compute_capture_id,
+        systems_capture_id=context["systems_capture_id"],
     )
     return 0 if compute_session is not None else 1
 
@@ -74,22 +127,47 @@ def run_compute_only(
         cursor = database.cursor()
         cursor.execute(
             """
-            SELECT v.exe_sha256
+            SELECT v.exe_sha256, v.label, r.label, a.name, r.parameters,
+                   p.capture_config
             FROM profiling_sessions p
             JOIN benchmark_runs r ON r.id = p.run_id
             JOIN variants v ON v.id = r.variant_id
+            JOIN applications a ON a.id = r.application_id
             WHERE p.id = %s AND p.profiler = 'systems'
             """,
             (session_id,),
         )
         row = cursor.fetchone()
+        if row is not None:
+            capture_config = row[5]
+            if isinstance(capture_config, str):
+                try:
+                    capture_config = json.loads(capture_config)
+                except ValueError:
+                    capture_config = {}
+            capture_config = (
+                dict(capture_config) if isinstance(capture_config, dict) else {}
+            )
+            systems_capture_id = capture_config.get("capture_id")
+            if not systems_capture_id:
+                systems_capture_id = str(uuid.uuid4())
+                capture_config["capture_id"] = systems_capture_id
+                cursor.execute(
+                    "UPDATE profiling_sessions SET capture_config = %s "
+                    "WHERE id = %s",
+                    (json.dumps(capture_config), session_id),
+                )
+                database.commit()
+        else:
+            systems_capture_id = None
     finally:
         database.close()
 
     if row is None:
         print(f"error: systems session {session_id} not found")
         return 1
-    if sha256_file(exe) != row[0]:
+    exe_sha = row[0]
+    if sha256_file(exe) != exe_sha:
         print("error: executable does not match the session variant")
         return 1
 
@@ -101,6 +179,14 @@ def run_compute_only(
         print("error: no kernels selected for compute profiling")
         return 1
 
+    context = {
+        "application": row[3],
+        "run_label": row[2] or "",
+        "variant_label": row[1] or "",
+        "exe_sha256": exe_sha,
+        "parameters": load_parameters(row[4]),
+        "systems_capture_id": systems_capture_id,
+    }
     print(f"[compute-only] session {session_id}, {len(selected)} kernels")
     return capture_and_ingest_compute(
         exe,
@@ -110,6 +196,7 @@ def run_compute_only(
         app_args,
         Path(config.get("out_root", "runs")),
         allow_app_crash,
+        context,
     )
 
 RANGES = ("none", "cudaProfilerApi", "nvtx", "hotkey")
@@ -191,6 +278,11 @@ def main() -> int:
             args.allow_app_crash,
         )
 
+    app_name = args.app or exe.stem
+    parameters = load_parameters(args.parameters) if args.parameters else {}
+    exe_sha = sha256_file(exe)
+    systems_capture_id = str(uuid.uuid4())
+
     print(f"[1/5] capture: {exe.name} under nsys")
     sqlite_path = capture(
         exe,
@@ -203,18 +295,50 @@ def main() -> int:
         hotkey_capture,
     )
     print(f"      {sqlite_path}")
+    manifest = {
+        "manifest_version": MANIFEST_VERSION,
+        "capture_id": systems_capture_id,
+        "profiler": "systems",
+        "application": app_name,
+        "run_label": args.run_name,
+        "variant_label": args.variant_label,
+        "exe_path": str(exe),
+        "exe_sha256": exe_sha,
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "parameters": parameters,
+        "capture_config": {
+            "range": capture_range,
+            "duration_seconds": duration,
+            "hotkey": hotkey_capture,
+            "nvtx_capture": nvtx_capture,
+        },
+        "artifact": "trace.sqlite",
+    }
+    try:
+        write_manifest(sqlite_path.parent, manifest)
+    except (OSError, ValueError) as exc:
+        print(f"error: failed to write capture manifest: {exc}")
+        return 1
 
     print("[2/5] ingest into MySQL")
-    parameters = json.loads(args.parameters) if args.parameters else None
     session_id = ingest(
         sqlite_path,
-        app=args.app or exe.stem,
+        app=app_name,
         variant_label=args.variant_label,
         run_label=args.run_name,
         exe=exe,
         parameters=parameters,
+        exe_sha256=exe_sha,
+        capture_id=systems_capture_id,
     )
     if session_id is None:
+        return 1
+
+    try:
+        with connect() as database:
+            apply_logical_mappings(database)
+    except (mysql.connector.Error, OSError, ValueError) as exc:
+        print(f"error: could not restore logical kernel mappings: {exc}")
         return 1
 
     print("[3/5] ranking")
@@ -232,6 +356,14 @@ def main() -> int:
         return 1
 
     print(f"[4/5] compute capture: {len(selected)} kernels")
+    context = {
+        "application": app_name,
+        "run_label": args.run_name,
+        "variant_label": args.variant_label,
+        "exe_sha256": exe_sha,
+        "parameters": parameters,
+        "systems_capture_id": systems_capture_id,
+    }
     status = capture_and_ingest_compute(
         exe,
         session_id,
@@ -240,6 +372,7 @@ def main() -> int:
         app_args,
         out_root,
         args.allow_app_crash,
+        context,
     )
     if status == 0:
         print("[5/5] compute ingest complete")
