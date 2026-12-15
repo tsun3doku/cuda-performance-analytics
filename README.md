@@ -3,6 +3,8 @@
 An automated profiling data pipeline for CUDA applications. 
 Nsight Systems and Compute captures are exported to SQLite & CSV, stored in MySQL, and analyzed with SQL and visualized with Streamlit
 
+![CUDA Performance Analytics dashboard](image.jpg)
+
 ## Requirements
 
 - Windows, NVIDIA GPU, Nsight Systems on `PATH`
