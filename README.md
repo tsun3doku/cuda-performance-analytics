@@ -7,7 +7,7 @@ Nsight Systems and Compute captures are exported to SQLite & CSV, stored in MySQ
 
 - Windows, NVIDIA GPU, Nsight Systems & Compute on `PATH` 
 - Python 
-- MySQL Server 
+- MySQL Server 8.0+ 
 
 ## Setup
 
@@ -17,40 +17,39 @@ Nsight Systems and Compute captures are exported to SQLite & CSV, stored in MySQ
    pip install -r requirements.txt
    ```
 
-2. As an administrator, create the database and initialize the schema:
+2. Have a MySQL server running.
+  The setup script uses `localhost:3306`, database `cuda_perf_analytics`, administrator `root`, and application user `perf` by default. 
+   It asks only for the MySQL root password and creates a restricted account with a generated password: 
 
-   ```sql
-   CREATE DATABASE IF NOT EXISTS cuda_perf_analytics
-     CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+   ```powershell
+   python python\init_db.py
    ```
+   To verify an existing installation:
 
-   With `cuda_perf_analytics` selected, execute `sql\schema.sql` and then
-   `sql\views.sql`. These scripts are never run automatically; ingestion
-   refuses a database whose schema version or required objects are missing.
-
-   For an existing database created before per-launch Compute report IDs,
-   execute `sql\migrations\002_compute_report_identity.sql` once before
-   re-running the schema and views scripts.
-
-3. Create an application user:
-
-   ```sql
-   CREATE USER IF NOT EXISTS 'perf'@'localhost' IDENTIFIED BY 'your_password';
-   GRANT SELECT, INSERT, UPDATE, DELETE ON cuda_perf_analytics.* TO 'perf'@'localhost';
+   ```powershell
+   python python\init_db.py --check
    ```
-
-4. Copy `.env.example` to `.env` and fill in the credentials.
-
+   Administrator privileges are used only during initialization.
 
 ## Usage
 
 ```powershell
-python python\run.py your_application_name --run-name "base or whatever"
+python python\run.py "C:\path\to\application.exe" --run-name "base"
 ```
 
-The application is launched under Nsight Systems. Default `config.json`, collection uses hotkey capture (F12) for up to 20 seconds: load the scene, start the simulation, press F12 to begin, press F12 again (or ideally wait out the duration) to stop. The run exports the capture and prints the top kernels by GPU time.
+or if you set your application on the PATH environment variable
 
-A Nsight Compute capture requires a separate run using --compute-only.
+```powershell
+python python\run.py application_name --run-name "base"
+```
+
+`--run-name` is optional but ideal when comparing multiple runs and keeping track of build change performance
+
+The application is launched under Nsight Systems. Default `config.json`, collection uses hotkey capture for up to 20 seconds: load the scene, start the simulation, press **F12** to begin, press **F12** again (or ideally wait out the duration) to stop. The run exports the capture and prints the top kernels by GPU time.
+
+A Nsight Compute capture requires a separate run using `--compute-only`.
+
+20 seconds is the default run duration, edit the `config.json` for your needs.
 
 For applications using CUDA graphs, `--cuda-graph-trace=node` is always enabled so individual kernel nodes are recorded.
 

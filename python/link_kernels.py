@@ -22,6 +22,7 @@ def main() -> int:
     problem = validate_schema(database)
     if problem is not None:
         print(f"error: database schema is not ready: {problem}")
+        print("run python python/init_db.py as an administrator first")
         database.close()
         return 1
     cursor = database.cursor()

@@ -192,8 +192,7 @@ def ingest(
     if problem is not None:
         print(f"error: database schema is not ready: {problem}")
         print(
-            "run sql/schema.sql and sql/views.sql as an administrative "
-            "user first"
+            "run python python/init_db.py as an administrator first"
         )
         database.close()
         return None

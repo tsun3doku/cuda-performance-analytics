@@ -1504,9 +1504,9 @@ def main() -> None:
     except mysql.connector.Error as exc:
         st.error(
             "Database schema or views are missing or outdated. Run "
-            "sql/migrations/002_compute_report_identity.sql on an existing "
-            "database, then run sql/schema.sql and sql/views.sql as an "
-            f"administrator. Details: {exc}"
+            "python python/init_db.py as an administrator, or "
+            "python python/init_db.py --check to validate the installation. "
+            f"Details: {exc}"
         )
         st.stop()
 

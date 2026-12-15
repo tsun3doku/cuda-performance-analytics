@@ -6,7 +6,6 @@ __pycache__/
 venv/
 .env
 .env.*
-!.env.example
 *.nsys-rep
 *.ncu-rep
 *.sqlite
