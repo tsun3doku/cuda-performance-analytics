@@ -6,11 +6,9 @@ import mysql.connector
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-from dotenv import load_dotenv
 
 from ingest import connect
 
-load_dotenv()
 alt.data_transformers.disable_max_rows()
 
 st.set_page_config(page_title="CUDA Performance Analytics", layout="wide")
@@ -78,7 +76,9 @@ def series_labels(
 
 def treemap_figure(frame: pd.DataFrame) -> go.Figure:
     background = "#F7F7F4"
-    root_label = f"GPU time — {frame['total_ms'].sum():,.1f} ms"
+    root_label = (
+        f"Top {len(frame)} kernel time — {frame['total_ms'].sum():,.1f} ms"
+    )
     figure = go.Figure(
         go.Treemap(
             ids=["root"] + frame["kernel_id"].astype(str).tolist(),
@@ -152,18 +152,26 @@ def render_kernel_details(
     kernel_id: int,
     scope: str,
     stats: pd.DataFrame,
+    session_seconds: float,
 ) -> None:
     row = stats[stats["kernel_id"].astype(int) == int(kernel_id)].iloc[0]
     st.divider()
     st.subheader(row["series"])
 
-    metrics = st.columns(6)
+    calls = int(row["calls"])
+    calls_per_sec = (
+        calls / float(session_seconds)
+        if float(session_seconds) > 0
+        else float("nan")
+    )
+    metrics = st.columns(7)
     metrics[0].metric("GPU share", f"{float(row['share_pct']):.1f}%")
-    metrics[1].metric("Calls", f"{int(row['calls']):,}")
-    metrics[2].metric("Mean", f"{float(row['avg_ms']):.3f} ms")
-    metrics[3].metric("Median", f"{float(row['p50_ms']):.3f} ms")
-    metrics[4].metric("P95", f"{float(row['p95_ms']):.3f} ms")
-    metrics[5].metric("Max", f"{float(row['max_ms']):.3f} ms")
+    metrics[1].metric("Calls", f"{calls:,}")
+    metrics[2].metric("Calls/s", f"{calls_per_sec:,.2f}")
+    metrics[3].metric("Mean", f"{float(row['avg_ms']):.3f} ms")
+    metrics[4].metric("Median", f"{float(row['p50_ms']):.3f} ms")
+    metrics[5].metric("P95", f"{float(row['p95_ms']):.3f} ms")
+    metrics[6].metric("Max", f"{float(row['max_ms']):.3f} ms")
 
     graph_filter = " AND graph_id IS NOT NULL" if scope == "graph" else ""
     executions = query(
@@ -321,6 +329,7 @@ def render_session_page(scope: str) -> None:
     view = "v_kernel_graph_stats" if scope == "graph" else "v_kernel_session_stats"
     runs = query(
         "SELECT * FROM v_run_overview "
+        "WHERE profiler = 'systems' "
         "ORDER BY started_at_utc DESC, session_id DESC"
     )
     if runs.empty:
@@ -328,7 +337,8 @@ def render_session_page(scope: str) -> None:
         return
     labels = {
         int(row.session_id): (
-            f"run {int(row.run_id)} | {row.application} | {row.started_at_utc}"
+            f"{str(row.run_label or 'unnamed').strip()} | "
+            f"{row.application} | {row.started_at_utc}"
         )
         for row in runs.itertuples()
     }
@@ -359,6 +369,9 @@ def render_session_page(scope: str) -> None:
         ORDER BY total_ns DESC
         """
     )
+    if stats.empty:
+        st.info("No kernel executions in the selected scope.")
+        return
     labels_map = series_labels(stats)
     stats["series"] = stats["kernel_id"].map(labels_map).astype(str)
     for column in ("total_ms", "avg_ms", "p50_ms", "p95_ms", "max_ms"):
@@ -370,7 +383,7 @@ def render_session_page(scope: str) -> None:
     top["avg_ms"] = top["avg_ms"].astype(float)
     top["calls"] = top["calls"].astype(int)
     kernel_choices = {
-        int(row.kernel_id): row.series for row in stats.itertuples()
+        int(row.kernel_id) for row in stats.itertuples()
     }
     st.subheader("Kernel GPU time share")
 
@@ -396,7 +409,11 @@ def render_session_page(scope: str) -> None:
         )
         if node_id.isdigit() and int(node_id) in kernel_choices:
             render_kernel_details(
-                int(session_id), int(node_id), scope, stats
+                int(session_id),
+                int(node_id),
+                scope,
+                stats,
+                float(run["session_seconds"]),
             )
         else:
             st.caption("Click a kernel tile to inspect it.")
@@ -406,18 +423,24 @@ def render_session_page(scope: str) -> None:
 
 def render_systems_trends(scope: str) -> None:
     view = "v_kernel_graph_stats" if scope == "graph" else "v_kernel_session_stats"
-    st.subheader("Kernel latency over runs")
+    st.subheader("Kernel metrics over runs")
 
     metric = st.sidebar.selectbox(
-        "Metric", ("avg_ms", "p50_ms", "p95_ms", "total_ms")
+        "Metric",
+        ("avg_ms", "p50_ms", "p95_ms", "total_ms", "calls_per_sec"),
     )
     window = st.sidebar.selectbox("Sessions", ("Last 10", "Last 25", "Last 50", "All"))
     same_duration = st.sidebar.checkbox("Only same capture duration", value=True)
 
     data = query(
         f"""
-        SELECT o.session_id, o.run_id, o.run_label, o.variant_label,
-               o.started_at_utc,
+        SELECT p.id AS session_id, r.id AS run_id,
+               r.label AS run_label, v.label AS variant_label,
+               a.name AS application,
+               p.started_at_utc,
+               TIMESTAMPDIFF(
+                   MICROSECOND, p.started_at_utc, p.ended_at_utc
+               ) / 1e6 AS session_seconds,
                JSON_EXTRACT(p.capture_config, '$.RUN_DURATION_MS') AS duration_ms,
                r.parameters AS run_parameters,
                s.kernel_group_key, s.logical_kernel_name,
@@ -427,10 +450,11 @@ def render_systems_trends(scope: str) -> None:
                s.p95_ns / 1e6 AS p95_ms,
                s.total_ns / 1e6 AS total_ms
         FROM {view} s
-        JOIN v_run_overview o ON o.session_id = s.session_id
         JOIN profiling_sessions p ON p.id = s.session_id
-        JOIN benchmark_runs r ON r.id = o.run_id
-        ORDER BY o.started_at_utc
+        JOIN benchmark_runs r ON r.id = p.run_id
+        JOIN variants v ON v.id = r.variant_id
+        JOIN applications a ON a.id = r.application_id
+        ORDER BY p.started_at_utc
         """
     )
     if data.empty:
@@ -440,6 +464,18 @@ def render_systems_trends(scope: str) -> None:
     data["duration_ms"] = pd.to_numeric(
         data["duration_ms"].astype(str).str.strip('"'), errors="coerce"
     )
+    data["session_seconds"] = pd.to_numeric(
+        data["session_seconds"], errors="coerce"
+    )
+    duration = data["session_seconds"].where(data["session_seconds"].gt(0))
+    data["calls_per_sec"] = data["calls"] / duration
+    application = st.sidebar.selectbox(
+        "Application", sorted(data["application"].dropna().unique())
+    )
+    data = data[data["application"] == application]
+    if data.empty:
+        st.info("No kernel data for this application.")
+        return
     sessions = data[
         [
             "session_id",
@@ -464,38 +500,44 @@ def render_systems_trends(scope: str) -> None:
         st.info("No comparable sessions.")
         return
 
-    sessions["run_short"] = (
-        "run "
-        + sessions["run_id"].astype(str)
-        + " "
-        + sessions["run_label"].fillna("").astype(str).str.strip()
-    )
-    sessions["run_short"] = sessions["run_short"].str.strip()
-    order = list(sessions["run_short"])
+    sessions = sessions.reset_index(drop=True)
+    sessions["display_run"] = range(1, len(sessions) + 1)
+    run_labels = {
+        int(row.session_id): (
+            f"{row.run_label or 'unnamed'} [{row.session_id}]"
+        )
+        for row in sessions.itertuples()
+    }
+    sessions["run_short"] = sessions["session_id"].map(run_labels)
+    session_ids = list(run_labels)
 
     display = st.sidebar.radio("Display", ("Absolute", "% vs baseline"))
     latest_session = int(sessions["session_id"].iloc[-1])
-    baseline = st.sidebar.selectbox(
+    baseline_id = st.sidebar.selectbox(
         "Baseline",
-        order,
-        index=max(0, len(order) - 2),
+        session_ids,
+        format_func=run_labels.get,
+        index=max(0, len(session_ids) - 2),
         key=f"baseline_{latest_session}",
     )
-    compare = st.sidebar.selectbox(
+    compare_id = st.sidebar.selectbox(
         "Compare run",
-        order,
-        index=len(order) - 1,
+        session_ids,
+        format_func=run_labels.get,
+        index=len(session_ids) - 1,
         key=f"compare_{latest_session}",
     )
     log_scale = st.sidebar.checkbox(
-        "Log scale (Y)", value=False, disabled=(display != "Absolute")
+        "Log scale (Y)",
+        value=False,
+        disabled=(display != "Absolute" or metric == "calls_per_sec"),
     )
-    if display != "Absolute":
+    if display != "Absolute" or metric == "calls_per_sec":
         log_scale = False
     noise = st.sidebar.slider("Tolerance (%)", 0.0, 10.0, 2.0, 0.5)
 
     data = data[data["session_id"].isin(sessions["session_id"])].merge(
-        sessions[["session_id", "run_short"]],
+        sessions[["session_id", "run_short", "display_run"]],
         on="session_id",
         validate="many_to_one",
     )
@@ -505,32 +547,54 @@ def render_systems_trends(scope: str) -> None:
     labels_map = series_labels(
         data, "kernel_group_key", "group_label"
     )
+    name_counts = {}
+    for name in labels_map.values():
+        name_counts[name] = name_counts.get(name, 0) + 1
+    labels_map = {
+        key: (
+            name
+            if name_counts[name] == 1
+            else f"{name} [{key}]"
+        )
+        for key, name in labels_map.items()
+    }
     data["series"] = data["kernel_group_key"].map(labels_map).astype(str)
     all_data = data
-    totals = all_data.groupby("series")["total_ns"].sum().sort_values(
+    totals = all_data.groupby("kernel_group_key")["total_ns"].sum().sort_values(
         ascending=False
     )
-    chosen = st.multiselect(
-        "Kernels", list(totals.index), default=list(totals.head(10).index)
+    chosen_keys = st.multiselect(
+        "Kernels",
+        list(totals.index),
+        default=list(totals.head(10).index),
+        format_func=labels_map.get,
     )
-    if not chosen:
+    if not chosen_keys:
         st.info("Select at least one kernel.")
         return
 
-    data = all_data[all_data["series"].isin(chosen)].copy()
+    data = all_data[
+        all_data["kernel_group_key"].isin(chosen_keys)
+    ].copy()
     data["value"] = pd.to_numeric(data[metric], errors="coerce")
+    metric_unit = "calls/s" if metric == "calls_per_sec" else "ms"
 
-    if display == "% vs baseline" and baseline is not None:
+    if display == "% vs baseline" and baseline_id is not None:
         baseline_values = (
-            data[data["run_short"] == baseline]
-            .set_index("series")["value"]
+            data[data["session_id"] == baseline_id]
+            .set_index("kernel_group_key")["value"]
         )
-        data["baseline_value"] = data["series"].map(baseline_values)
-        data["plot_value"] = (data["value"] / data["baseline_value"] - 1) * 100
-        y_title = f"% change vs {baseline}"
+        data["baseline_value"] = data["kernel_group_key"].map(baseline_values)
+        defined_baseline = data["baseline_value"].where(
+            data["baseline_value"].ne(0)
+        )
+        data["plot_value"] = (
+            data["value"] / defined_baseline - 1
+        ) * 100
+        y_title = f"% change vs {run_labels[baseline_id]}"
     else:
         data["plot_value"] = data["value"]
-        y_title = f"{metric} (ms)"
+        y_title = f"{metric} ({metric_unit})"
 
     caption = f"{len(sessions)} session(s)"
     if excluded:
@@ -538,23 +602,29 @@ def render_systems_trends(scope: str) -> None:
     if len(sessions) == 1:
         caption += " | one run only, so each kernel is a single point"
     if display == "% vs baseline":
-        caption += f" | values relative to {baseline}"
+        caption += f" | values relative to {run_labels[baseline_id]}"
     if log_scale:
         caption += " | log scale"
-    variants = sorted(data["variant_label"].dropna().unique())
-    if variants:
-        caption += f" | variants: {', '.join(variants)}"
     st.caption(caption)
 
     tooltip = [
-        alt.Tooltip("run_id:Q", title="run", format=".0f"),
+        alt.Tooltip("display_run:Q", title="run", format=".0f"),
         alt.Tooltip("run_short:N", title="name"),
         alt.Tooltip("series:N", title="kernel"),
         alt.Tooltip(
             "kernel_group_key:N", title="kernel group"
         ),
-        alt.Tooltip("value:Q", format=".3f", title=f"{metric} (ms)"),
+        alt.Tooltip(
+            "value:Q",
+            format=".3f",
+            title=(
+                f"{metric} ({metric_unit})"
+                if display == "Absolute"
+                else "% vs baseline"
+            ),
+        ),
         alt.Tooltip("calls:Q", title="calls"),
+        alt.Tooltip("calls_per_sec:Q", format=".3f", title="calls/s"),
         alt.Tooltip("run_parameters:N", title="parameters"),
     ]
     if display == "% vs baseline":
@@ -567,8 +637,8 @@ def render_systems_trends(scope: str) -> None:
         .mark_line(point=True)
         .encode(
             x=alt.X(
-                "run_id:Q",
-                title="Run",
+                "display_run:Q",
+                title="Run (chronological)",
                 axis=alt.Axis(tickMinStep=1, format="d", grid=False),
                 scale=alt.Scale(zero=False),
             ),
@@ -601,27 +671,25 @@ def render_systems_trends(scope: str) -> None:
     st.altair_chart(chart, use_container_width=True)
 
     pivot = data.pivot(
-        index="run_short", columns="series", values="plot_value"
-    ).reindex(order)
+        index="session_id", columns="kernel_group_key", values="plot_value"
+    ).reindex(session_ids)
+    pivot.index = [run_labels[int(session_id)] for session_id in pivot.index]
+    pivot.columns = [labels_map.get(key, key) for key in pivot.columns]
     with st.expander("Values per run"):
         st.dataframe(pivot, use_container_width=True)
 
     st.divider()
     st.subheader("Run Comparison")
-    if len(order) < 2:
+    if len(session_ids) < 2:
         st.info("Add another run to enable run comparison.")
         return
-    if compare == baseline:
+    if compare_id == baseline_id:
         st.info("Select different baseline and comparison runs.")
         return
-    st.caption(f"{compare} vs {baseline}")
+    st.caption(
+        f"{run_labels[compare_id]} vs {run_labels[baseline_id]}"
+    )
 
-    baseline_id = int(
-        sessions.loc[sessions["run_short"] == baseline, "session_id"].iloc[0]
-    )
-    compare_id = int(
-        sessions.loc[sessions["run_short"] == compare, "session_id"].iloc[0]
-    )
     both = all_data[
         all_data["session_id"].isin([baseline_id, compare_id])
     ].copy()
@@ -639,7 +707,16 @@ def render_systems_trends(scope: str) -> None:
         validate="one_to_one",
     )
     table = pd.DataFrame(index=joined.index)
+    table["calls_baseline"] = joined["calls_baseline"].astype(int)
     table["calls"] = joined["calls_current"].astype(int)
+    seconds_baseline = joined["session_seconds_baseline"].astype(float)
+    seconds_current = joined["session_seconds_current"].astype(float)
+    table["calls_per_sec_baseline"] = table["calls_baseline"] / (
+        seconds_baseline.where(seconds_baseline.gt(0))
+    )
+    table["calls_per_sec_current"] = table["calls"] / (
+        seconds_current.where(seconds_current.gt(0))
+    )
     for column, label in (
         ("avg_ms", "avg"),
         ("p50_ms", "p50"),
@@ -649,17 +726,25 @@ def render_systems_trends(scope: str) -> None:
         now = joined[f"{column}_current"].astype(float)
         table[f"{label}_baseline"] = base
         table[f"{label}_current"] = now
-        table[f"{label} Δ%"] = (now / base - 1) * 100
+        table[f"{label} Δ%"] = (
+            now / base.where(base.ne(0)) - 1
+        ) * 100
 
-    table["impact_ms"] = (
+    table["latency_impact_ms"] = (
         table["avg_current"] - table["avg_baseline"]
     ) * table["calls"]
+    table["total_delta_ms"] = (
+        joined["total_ns_current"].astype(float)
+        - joined["total_ns_baseline"].astype(float)
+    ) / 1e6
     table.insert(0, "kernel", joined["series_current"].astype(str))
     table = table.sort_values(
-        "impact_ms", key=lambda values: values.abs(), ascending=False
+        "latency_impact_ms",
+        key=lambda values: values.abs(),
+        ascending=False,
     ).reset_index(drop=True)
 
-    top = table.head(10).copy()
+    top = table[table["avg Δ%"].notna()].head(10).copy()
     top["change"] = top["avg Δ%"].astype(float)
     top["bucket"] = "Within tolerance"
     top.loc[top["change"] > noise, "bucket"] = "Slower"
@@ -694,7 +779,16 @@ def render_systems_trends(scope: str) -> None:
             tooltip=[
                 alt.Tooltip("kernel:N", title="kernel"),
                 alt.Tooltip("change:Q", format="+.2f", title="mean Δ%"),
-                alt.Tooltip("impact_ms:Q", format="+.1f", title="impact (ms)"),
+                alt.Tooltip(
+                    "latency_impact_ms:Q",
+                    format="+.1f",
+                    title="latency impact (ms)",
+                ),
+                alt.Tooltip(
+                    "total_delta_ms:Q",
+                    format="+.1f",
+                    title="total Δ (ms)",
+                ),
             ],
         )
     )
@@ -733,15 +827,20 @@ def render_systems_trends(scope: str) -> None:
         )
         .configure_view(stroke=None)
     )
-    st.markdown("**Mean latency change vs baseline**")
-    st.altair_chart(comparison, use_container_width=True)
-    st.caption("green = faster, red = slower, grey within tolerance")
+    if top.empty:
+        st.info("No defined percentage changes to chart.")
+    else:
+        st.markdown("**Mean latency change vs baseline**")
+        st.altair_chart(comparison, use_container_width=True)
 
     show_absolute = st.checkbox("Show absolute values", value=False)
 
     column_names = {
         "kernel": "Kernel",
-        "calls": "Calls",
+        "calls_baseline": "Calls baseline",
+        "calls": "Calls current",
+        "calls_per_sec_baseline": "Calls/s baseline",
+        "calls_per_sec_current": "Calls/s current",
         "avg_baseline": "Mean baseline (ms)",
         "avg_current": "Mean current (ms)",
         "avg Δ%": "Mean Δ%",
@@ -751,17 +850,29 @@ def render_systems_trends(scope: str) -> None:
         "p95_baseline": "P95 baseline (ms)",
         "p95_current": "P95 current (ms)",
         "p95 Δ%": "P95 Δ%",
-        "impact_ms": "Impact (ms)",
+        "latency_impact_ms": "Latency impact (ms)",
+        "total_delta_ms": "Total Δ (ms)",
     }
 
     columns = (
         list(column_names)
         if show_absolute
-        else ["kernel", "avg Δ%", "p50 Δ%", "p95 Δ%"]
+        else [
+            "kernel",
+            "avg Δ%",
+            "p50 Δ%",
+            "p95 Δ%",
+            "calls_per_sec_baseline",
+            "calls_per_sec_current",
+            "latency_impact_ms",
+            "total_delta_ms",
+        ]
     )
     shown = table[columns].rename(columns=column_names)
 
     delta_columns = ["Mean Δ%", "Median Δ%", "P95 Δ%"]
+    impact_columns = ["Latency impact (ms)", "Total Δ (ms)"]
+    rate_columns = ["Calls/s baseline", "Calls/s current"]
 
     def delta_color(value: float) -> str:
         if pd.isna(value):
@@ -774,24 +885,23 @@ def render_systems_trends(scope: str) -> None:
 
     styled = shown.style.map(delta_color, subset=delta_columns)
     styled = styled.format({column: "{:+.1f}" for column in delta_columns})
+    styled = styled.format({column: "{:+.1f}" for column in impact_columns})
+    styled = styled.format({column: "{:.2f}" for column in rate_columns})
     if show_absolute:
         millisecond_columns = [
-            column for column in shown.columns if "(ms)" in column
+            column
+            for column in shown.columns
+            if "(ms)" in column and column not in impact_columns
         ]
-        styled = styled.format(
-            {column: "{:.3f}" for column in millisecond_columns}
-        )
-        styled = styled.format({"Impact (ms)": "{:+.1f}", "Calls": "{:,}"})
+        if millisecond_columns:
+            styled = styled.format(
+                {column: "{:.3f}" for column in millisecond_columns}
+            )
+        styled = styled.format({
+            "Calls baseline": "{:,}",
+            "Calls current": "{:,}",
+        })
 
-    new_kernels = len(current_rows.index.difference(baseline_rows.index))
-    missing_kernels = len(baseline_rows.index.difference(current_rows.index))
-    caption = (
-        f"{len(table)} kernels in both runs | sorted by absolute time impact | "
-        f"green = faster, red = slower, grey within ±{noise:.1f}% tolerance"
-    )
-    if new_kernels or missing_kernels:
-        caption += f" | excluded: {new_kernels} new, {missing_kernels} missing"
-    st.caption(caption)
     st.dataframe(styled, use_container_width=True, hide_index=True)
 
 
@@ -978,31 +1088,23 @@ def render_compute_trends() -> None:
         .groupby("session_id", as_index=False)["metric_value"]
         .mean()
     )
-    values = {
-        int(row.session_id): float(row.metric_value) * scale
-        for row in metrics.itertuples()
-        if pd.notna(row.metric_value)
-    }
-    frame = pd.DataFrame(
-        {
-            "Session": [
-                value for value in order
-                if int(
-                    sessions.loc[
-                        sessions["label"] == value, "session_id"
-                    ].iloc[0]
-                )
-                in values
-            ]
-        }
+    frame = (
+        sessions[["session_id", "label"]]
+        .merge(
+            metrics,
+            on="session_id",
+            how="inner",
+            validate="one_to_one",
+        )
+        .rename(columns={
+            "label": "Session",
+            "metric_value": "Value",
+        })
     )
-    session_ids_by_label = {
-        row.label: int(row.session_id) for row in sessions.itertuples()
-    }
-    frame["Value"] = [
-        values[session_ids_by_label[label_value]]
-        for label_value in frame["Session"]
-    ]
+    if frame.empty:
+        st.info(f"{metric_label} is not available for this kernel.")
+        return
+    frame["Value"] *= scale
 
     y_title = f"{label} ({unit})" if unit else label
     chart = (
@@ -1306,10 +1408,7 @@ def render_diagnostics_page() -> None:
         return
 
     labels = {
-        int(row.session_id): (
-            f"run {int(row.run_id)} | {row.run_label or ''} | "
-            f"compute {int(row.session_id)} | {row.captured_at}"
-        )
+        int(row.session_id): f"compute {int(row.session_id)}"
         for row in sessions.itertuples()
     }
     options = list(labels)
@@ -1395,20 +1494,11 @@ def render_diagnostics_page() -> None:
     values = _metric_values(metrics)
 
     st.markdown(f"### {kernel_labels[int(kernel_id)]}")
-    st.caption(labels[session_id])
-    st.caption(
-        "Counter values depend on context. A higher number is not "
-        "automatically better."
-    )
 
     render_summary_metrics(OVERVIEW_METRICS, values)
 
     st.markdown("**Hardware throughput**")
     render_summary_metrics(THROUGHPUT_METRICS, values)
-    st.caption(
-        "L1/TEX throughput is measured over active cycles. SM, DRAM and "
-        "L2 are measured over elapsed cycles."
-    )
 
     st.markdown("**Occupancy constraints**")
     render_occupancy_constraints(values)
@@ -1443,12 +1533,6 @@ def render_diagnostics_page() -> None:
         ):
             st.markdown("**Pipeline utilization**")
             st.info("Not collected (InstructionStats).")
-        else:
-            st.caption(
-                "Pipe utilization shows the percentage of peak cycles. "
-                "FP32 and FP64 instruction counts require the "
-                "InstructionStats section."
-            )
 
     stall_column, memory_column = st.columns(2)
 
@@ -1460,9 +1544,6 @@ def render_diagnostics_page() -> None:
         else:
             render_metric_bars(
                 None, stall_entries, values, "cycles per issue"
-            )
-            st.caption(
-                "Cycles per issued warp instruction, not percentages."
             )
 
     with memory_column:

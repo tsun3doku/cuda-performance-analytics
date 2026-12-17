@@ -4,32 +4,30 @@ from ingest import connect
 def rank_kernels(
     session_id: int, scope: str = "graph", limit: int = 10
 ) -> list[dict]:
-    where = "e.session_id = %s"
-    if scope == "graph":
-        where += " AND e.graph_id IS NOT NULL"
-
     database = connect()
     try:
         cursor = database.cursor()
         cursor.execute(
-            f"""
+            """
             SELECT k.id AS kernel_id,
                    k.short_name,
                    k.demangled_name,
                    k.mangled_name,
-                   COUNT(*) AS calls,
-                   SUM(e.duration_ns) AS total_ns,
-                   AVG(e.duration_ns) AS avg_ns,
-                   ROUND(100 * SUM(e.duration_ns)
-                         / SUM(SUM(e.duration_ns)) OVER (), 2) AS share_pct
-            FROM kernel_executions e
-            JOIN kernels k ON k.id = e.kernel_id
-            WHERE {where}
-            GROUP BY k.id, k.short_name
-            ORDER BY total_ns DESC
+                   s.calls,
+                   s.total_ns,
+                   s.total_ns / s.calls AS avg_ns,
+                   ROUND(
+                       100 * s.total_ns / SUM(s.total_ns) OVER (),
+                       2
+                   ) AS share_pct
+            FROM kernel_session_stats s
+            JOIN kernels k ON k.id = s.kernel_id
+            WHERE s.session_id = %s
+              AND s.scope = %s
+            ORDER BY s.total_ns DESC
             LIMIT %s
             """,
-            (session_id, limit),
+            (session_id, scope, limit),
         )
         rows = cursor.fetchall()
     finally:

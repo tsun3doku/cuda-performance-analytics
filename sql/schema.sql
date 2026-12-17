@@ -136,6 +136,23 @@ CREATE TABLE IF NOT EXISTS kernel_executions (
     REFERENCES graph_launches (id) ON DELETE SET NULL ON UPDATE RESTRICT
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS kernel_session_stats (
+  session_id BIGINT UNSIGNED NOT NULL,
+  scope ENUM('all', 'graph') NOT NULL,
+  kernel_id BIGINT UNSIGNED NOT NULL,
+  calls BIGINT UNSIGNED NOT NULL,
+  total_ns BIGINT UNSIGNED NOT NULL,
+  p50_ns BIGINT UNSIGNED NOT NULL,
+  p95_ns BIGINT UNSIGNED NOT NULL,
+  max_ns BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (session_id, scope, kernel_id),
+  KEY ix_kstats_kernel (kernel_id),
+  CONSTRAINT fk_kstats_session FOREIGN KEY (session_id)
+    REFERENCES profiling_sessions (id) ON DELETE CASCADE ON UPDATE RESTRICT,
+  CONSTRAINT fk_kstats_kernel FOREIGN KEY (kernel_id)
+    REFERENCES kernels (id) ON DELETE RESTRICT ON UPDATE RESTRICT
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS kernel_profiles (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   session_id BIGINT UNSIGNED NOT NULL,

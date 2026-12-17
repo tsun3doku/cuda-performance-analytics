@@ -11,6 +11,7 @@ from dotenv import dotenv_values
 
 from ingest import (
     SCHEMA_VERSION,
+    backfill_session_stats,
     default_out_root,
     ingest_all,
     validate_schema,
@@ -273,11 +274,11 @@ def initialize() -> int:
         cursor.execute(f"USE `{database}`")
 
         version = existing_schema_version(cursor, database)
-        if version is not None and version != SCHEMA_VERSION:
+        if version not in (None, 3, SCHEMA_VERSION):
             raise SetupError(
                 f"database '{database}' uses schema version {version}; "
-                f"this release requires version {SCHEMA_VERSION}. "
-                "Use a new database. In-place upgrades are not supported."
+                f"this release supports fresh databases and the version 3 "
+                f"to {SCHEMA_VERSION} upgrade. Use a new database."
             )
 
         account_exists = application_account_exists(
@@ -294,8 +295,16 @@ def initialize() -> int:
         write_environment(settings)
         print("[2/6] Initializing database schema")
         run_script(cursor, SCHEMA_PATH)
-        print("[3/6] Creating SQL views")
+        print("[3/6] Backfilling statistics and creating SQL views")
+        backfilled = backfill_session_stats(admin)
+        if backfilled:
+            print(f"      backfilled {backfilled} session(s)")
         run_script(cursor, VIEWS_PATH)
+        cursor.execute(
+            "INSERT INTO schema_meta (id, version) VALUES (1, %s) "
+            "ON DUPLICATE KEY UPDATE version = VALUES(version)",
+            (SCHEMA_VERSION,),
+        )
         print("[4/6] Creating application account")
         create_application_user(
             cursor, database, app_user, settings["app_password"], account_host

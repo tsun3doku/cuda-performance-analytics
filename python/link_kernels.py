@@ -1,7 +1,5 @@
 import argparse
 
-from dotenv import load_dotenv
-
 from ingest import connect, save_logical_mapping, validate_schema
 
 
@@ -15,7 +13,6 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
 
-    load_dotenv()
     kernel_ids = sorted(set(args.kernel_id))
 
     database = connect()
@@ -107,12 +104,13 @@ def main() -> int:
 
     cursor.execute(
         """
-        SELECT e.session_id, COUNT(DISTINCT e.kernel_id) AS signatures
-        FROM kernel_executions e
-        JOIN kernel_group_members m ON m.kernel_id = e.kernel_id
+        SELECT s.session_id, COUNT(*) AS signatures
+        FROM kernel_session_stats s
+        JOIN kernel_group_members m ON m.kernel_id = s.kernel_id
         WHERE m.logical_kernel_id = %s
-        GROUP BY e.session_id
-        HAVING COUNT(DISTINCT e.kernel_id) > 1
+          AND s.scope = 'all'
+        GROUP BY s.session_id
+        HAVING COUNT(*) > 1
         """,
         (logical_id,),
     )
